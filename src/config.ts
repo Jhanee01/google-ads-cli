@@ -19,6 +19,11 @@ export const config = {
   get plansDir() { return env('PLANS_DIR', './plans') },
   get auditLog() { return env('AUDIT_LOG', './audit.log.jsonl') },
   get planTtlHours() { return Number(env('PLAN_TTL_HOURS', '24')) },
+  /** The agent's memory files (agents.md, tools.md, memory.md); optional. */
+  get agentMemoryDir() { return env('AGENT_MEMORY_DIR') },
+  /** A planner that owns the notes: `<PLANNER_EXE> agent memory "<PLANNER_AGENT>" --add "<note>"`; optional. */
+  get plannerExe() { return env('PLANNER_EXE') },
+  get plannerAgent() { return env('PLANNER_AGENT') },
 }
 
 /** An error whose message is meant for the user / agent (printed as JSON, exit code 1). */

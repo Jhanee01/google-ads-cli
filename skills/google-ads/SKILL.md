@@ -13,7 +13,8 @@ by design. Do not try to work around it.
 ## Knowledge
 
 - General playbook: `knowledge/playbook/` in the google-ads-cli repo (measurement, bidding,
-  diagnosis, keyword planning, match types, negatives, ad copy, targeting, assets, approval).
+  diagnosis, keyword planning, match types, negatives, ad copy, targeting, assets, CPC and CPA,
+  approval).
 - The account's own knowledge base (its `Wiki.md`): the business, what it does not offer,
   broken tracking periods, past changes. **Read its summary first.** Account facts win over the
   general playbook.
@@ -30,7 +31,9 @@ by design. Do not try to work around it.
 5. For each change the user wants, run the finding's `action` (or the matching write command).
    Show the plan's `summary`, `warnings` and path. Stop there; the user applies it.
 6. After the user applied it, write the history entry in the account knowledge base and remind
-   them of the 24–72 h re-check.
+   them of the 24–72 h re-check. `apply` already noted it in the agent's memory when configured;
+   7 days later `google-ads review-changes --note` measures the effect (CPC, CTR, CPA before/after)
+   and notes it once. Write other verified lessons with `google-ads note "<one or two sentences>"`.
 
 ## Rules
 
@@ -48,8 +51,18 @@ by design. Do not try to work around it.
   you decide whether a word is really never wanted. Words wrong for every campaign go into a
   shared list (`create-negative-list --attach`); use `--with-accent-variants` for accented terms;
   mine `ngrams --days 60` for single words that spoil many searches.
+- **Lower CPC and CPA:** follow `knowledge/playbook/cpc-and-cpa.md`: free rank and waste first,
+  then the CPC cap rules; `google-ads segments` for time / weekday / device / position, acting only
+  on rows judged `zero-conversions` or `high-cpa`. "not-enough-data" is the answer, not a reason
+  to lower the gate.
+- **Competitors:** Google does not reveal what others bid on. Ask the user for the domains from
+  Auction insights (Google Ads UI), or the advertisers on a Google search for the main keyword
+  (never click their ads), then `keyword-plan --seed … --competitor …`: read `gaps` first (on-topic
+  competitor ideas the account neither has nor blocks); `--no-off-topic` drops the rest of their site.
+  A keyword with `brandOf` is a competitor's name: a negative candidate, never a keyword.
 - **New campaigns**, in this order:
-  1. Keywords per service: `knowledge/playbook/keyword-planning.md`; numbers from `keyword-ideas`.
+  1. Keywords per service: `knowledge/playbook/keyword-planning.md`; numbers from `keyword-plan`
+     (seeds + own site + competitors, grouped into themes, with CPC and clicks a day for the budget).
   2. Negatives before launch, by category: `knowledge/playbook/negatives.md`.
   3. Ad copy: `knowledge/playbook/ad-copy.md`. Read the landing pages first; every price or
      promise in the text must be on the page. Write 2 RSAs per ad group with the main keywords

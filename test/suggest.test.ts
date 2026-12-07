@@ -2,10 +2,11 @@
 import { describe, expect, it } from 'vitest'
 import { analyze, containsWord, cpcCap, DEFAULT_RULES, type CampaignData, type DailyData, type Rules, type SuggestData } from '../src/suggest.js'
 import { buildAddKeywords } from '../src/builders.js'
+import { hourBlock, judgeSegments, segmentKey, sumSegments, trustedWindow, type SegmentRow } from '../src/segments.js'
 
 const camp = (over: Partial<CampaignData> = {}): CampaignData => ({
   id: '10', name: 'Search', status: 'ENABLED', biddingStrategyType: 'TARGET_SPEND', geoTargetType: 'PRESENCE',
-  cost: 20000, clicks: 100, impressions: 900, conversions: 20, impressionShare: 0.4, rankLost: 0.2, budgetLost: 0.1, ...over,
+  cost: 20000, clicks: 100, impressions: 900, conversions: 20, impressionShare: 0.4, rankLost: 0.2, budgetLost: 0.1, maxCpc: 1000, ...over,
 })
 const data = (over: Partial<SuggestData> = {}): SuggestData => ({
   windowDays: 30, windowStart: '2026-10-06', windowEnd: '2026-11-04',
@@ -264,5 +265,76 @@ describe('add-keyword', () => {
       { create: { adGroup: 'customers/1/adGroups/20', status: 'ENABLED', keyword: { text: 'service price', matchType: 'EXACT' } } },
     ])
     expect(c.warnings[0]).toMatch(/--resume/)
+  })
+})
+
+describe('cost per click and conversion', () => {
+  it('Maximize clicks without a cap → a cap of about 4x the average CPC', () => {
+    const f = analyze(data({ campaigns: [camp({ maxCpc: undefined })] }), rules()).findings.find(x => x.rule === 'cpc-cap-missing')!
+    expect(f.action).toBe('google-ads set-bidding --campaign 10 --strategy max-clicks --max-cpc 800')
+    expect(rulesOf(data({ campaigns: [camp({ maxCpc: undefined, biddingStrategyType: 'MANUAL_CPC' })] }))).not.toContain('cpc-cap-missing')
+  })
+  it('average CPC at the cap: budget-limited → lower it; rank-limited → raise it; far below the cap → nothing', () => {
+    const lower = analyze(data({ campaigns: [camp({ maxCpc: 220, budgetLost: 0.3, rankLost: 0.4 })] }), rules()).findings.find(x => x.rule === 'cpc-cap-high')!
+    expect(lower.action).toBe('google-ads set-bidding --campaign 10 --strategy max-clicks --max-cpc 190')
+    const higher = analyze(data({ campaigns: [camp({ maxCpc: 220, budgetLost: 0, rankLost: 0.4 })] }), rules()).findings.find(x => x.rule === 'cpc-cap-binding')!
+    expect(higher.action).toBe('google-ads set-bidding --campaign 10 --strategy max-clicks --max-cpc 260')
+    expect(rulesOf(data({ campaigns: [camp({ maxCpc: 400, budgetLost: 0.3 })] })).filter(r => r.startsWith('cpc-cap'))).toEqual([])
+  })
+
+  const seg = (by: SegmentRow['by'], key: string, cost: number, clicks: number, conversions: number): SegmentRow =>
+    ({ campaignId: '10', by, key, cost, clicks, impressions: clicks * 10, conversions })
+  const window = { from: '2026-08-01', to: '2026-10-29', days: 90 }
+
+  it('the minimum-data gate: 0 conversions count only when ~3 were expected and it cost 3x the CPA', () => {
+    // campaign: 400 clicks, 40 conv (10 %), CPA 1000
+    const rows = [seg('hour', '08-12', 20000, 200, 25), seg('hour', '12-16', 16000, 160, 15), seg('hour', '20-24', 4000, 40, 0)]
+    const j = judgeSegments(rows, DEFAULT_RULES)
+    expect(j.map(x => x.judgement)).toEqual(['ok', 'ok', 'zero-conversions'])
+    expect(j[2].expectedConversions).toBe(4)
+    // the same block with 20 clicks: 2 expected → not enough data
+    expect(judgeSegments([rows[0], rows[1], seg('hour', '20-24', 4000, 20, 0)], DEFAULT_RULES)[2].judgement).toBe('not-enough-data')
+    const f = analyze(data({ segments: rows, segmentWindow: window }), rules()).findings.find(x => x.rule === 'segment-zero-conversions')!
+    expect(f.title).toContain('time block 20-24')
+    expect(f.why).toContain('Ad schedule')
+  })
+  it('a high CPA needs 5 conversions in the segment and 30 in the campaign', () => {
+    const rows = [seg('device', 'mobile', 20000, 300, 30), seg('device', 'desktop', 12000, 60, 6)]
+    expect(judgeSegments(rows, DEFAULT_RULES).map(x => x.judgement)).toEqual(['ok', 'high-cpa'])
+    expect(rulesOf(data({ segments: rows, segmentWindow: window }))).toContain('segment-high-cpa')
+    const few = [seg('device', 'mobile', 20000, 300, 20), seg('device', 'desktop', 12000, 60, 6)]
+    expect(judgeSegments(few, DEFAULT_RULES).map(x => x.judgement)).toEqual(['not-enough-data', 'not-enough-data'])
+  })
+  it('top of page: much dearer and not converting better → top-slot-overpay', () => {
+    const rows = [seg('slot', 'top', 30000, 100, 10), seg('slot', 'other', 10000, 100, 25)]
+    expect(rulesOf(data({ segments: rows, segmentWindow: window }))).toContain('top-slot-overpay')
+    const fair = [seg('slot', 'top', 30000, 100, 30), seg('slot', 'other', 10000, 100, 10)]
+    expect(rulesOf(data({ segments: fair, segmentWindow: window }))).not.toContain('top-slot-overpay')
+  })
+  it('keys: 4-hour blocks, weekdays, devices, top vs other; sums the hours of a block', () => {
+    expect([0, 3, 4, 23].map(hourBlock)).toEqual(['00-04', '00-04', '04-08', '20-24'])
+    expect([segmentKey('day', 'MONDAY'), segmentKey('device', 'MOBILE'), segmentKey('slot', 'SEARCH_SIDE'), segmentKey('slot', 'SEARCH_TOP'), segmentKey('device', 'UNKNOWN')])
+      .toEqual(['monday', 'mobile', 'other', 'top', null])
+    expect(sumSegments([seg('hour', '00-04', 100, 1, 0), seg('hour', '00-04', 200, 2, 1)])).toEqual([seg('hour', '00-04', 300, 3, 1)].map(r => ({ ...r, impressions: 30 })))
+  })
+  it('the cost window starts at the verification date and after invalid periods; under 14 days it does not run', () => {
+    const today = new Date(2026, 11, 7)
+    expect(trustedWindow({ trackingVerifiedOn: '2026-11-24', invalidConversionPeriods: [] }, 90, today)).toBeNull()
+    expect(trustedWindow({ trackingVerifiedOn: '2026-11-01', invalidConversionPeriods: [] }, 90, today)).toEqual({ from: '2026-11-01', to: '2026-12-06', days: 36 })
+    expect(trustedWindow({ trackingVerifiedOn: '2026-01-01', invalidConversionPeriods: [{ from: '2026-09-01', to: '2026-10-31' }] }, 90, today))
+      .toEqual({ from: '2026-11-01', to: '2026-12-06', days: 36 })
+    expect(trustedWindow({ trackingVerifiedOn: null, invalidConversionPeriods: [] }, 90, today)).toBeNull()
+  })
+  it('30+ verified conversions and steady weeks on Maximize clicks → smart-bidding-ready; uneven weeks or fresh tracking → nothing', () => {
+    const daily = (perDay: (i: number) => number): DailyData[] => Array.from({ length: 28 }, (_, i) => {
+      const d = new Date(2026, 9, 8 + i)
+      return { campaignId: '10', date: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, cost: 2000, clicks: 10, impressions: 100, conversions: perDay(i) }
+    })
+    const steady = daily(i => (i % 7 === 0 ? 2 : 1))
+    const f = analyze(data({ daily: steady }), rules()).findings.find(x => x.rule === 'smart-bidding-ready')!
+    expect(f.action).toBe('google-ads set-bidding --campaign 10 --strategy max-conversions')
+    expect(rulesOf(data({ daily: daily(i => (i < 7 ? 4 : 1)) }))).not.toContain('smart-bidding-ready')
+    expect(rulesOf(data({ daily: steady }), rules({ trackingVerifiedOn: '2026-10-20' }))).not.toContain('smart-bidding-ready')
+    expect(rulesOf(data({ daily: steady, campaigns: [camp({ biddingStrategyType: 'MAXIMIZE_CONVERSIONS', conversions: 32 })] }))).not.toContain('smart-bidding-ready')
   })
 })

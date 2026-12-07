@@ -70,6 +70,10 @@ Three layers, each doing what it is good at:
 | `geo-search <name> [--country HU]` | geo target IDs by name |
 | `ads [--campaign]` | the live responsive search ads by ad group (headlines with pins, Ad Strength, approval) and the assets each campaign shows, with the ad copy checks |
 | `keyword-ideas --seed a,b [--url] --geo ids --language id` | Keyword Planner ideas for the area: monthly searches, competition, bid range; `inAccount` (close variants count) and `blockedIn` (a negative would block it) |
+| `keyword-plan [--seed a,b] [--url] [--site own.com] [--competitor a.com,b.com] --geo Budapest\|ids --language hu\|id [--daily-budget 2000] [--exclude jobs] [--no-off-topic]` | the universal keyword planner: every Keyword Planner source in one run, merged (each idea keeps its sources), filtered, grouped into themes (one theme = one ad group candidate) with average CPC, bid range, seasonality (peak / low month, last 3 months vs the year) and clicks a day the budget buys; `inAccount`, `blockedIn`, `brandOf` (a competitor's name: a negative candidate), `onTopic` (shares a stem with a seed word: competitor sites bring their whole site, off-topic ideas are noise; `--no-off-topic` drops them); with `--competitor` a `gaps` list: on-topic competitor ideas the account neither has nor blocks |
+| `competitor-keywords --site a.com,b.com [--own example.com] --geo ids --language id` | keywords the competitors' websites are about (Keyword Planner site seed): how many competitors produce each, volume, bid range, gaps against your own site. Google does not reveal what others bid on (Auction insights is UI-only); copy the competitor domains from there |
+| `segments [--by hour,day,device,slot] [--days 90] [--campaign]` | CPC, CTR, conversion rate and CPA by 4-hour block, weekday, device and position, each row judged by the minimum-data gate ([cpc-and-cpa](knowledge/playbook/cpc-and-cpa.md)) |
+| `review-changes [--days 7] [--note]` | the measured effect of every applied plan: the same number of days before and after, for the campaigns it touched; CPC, CTR, conversions, CPA; other changes in the span listed |
 | `check-spec --spec file [--offline]` | every check of `create-campaign` without uploading: errors (Google's limits) and warnings (playbook), with keyword–headline coverage per ad group |
 | `suggest --days [--rules file]` | rule-based findings from the playbook, each with its reason and the plan command |
 
@@ -166,6 +170,17 @@ Commas are not allowed in keywords, and Google treats them as word breaks: a PHR
 |---|---|
 | `apply <plan.json> [--yes]` | runs a plan; appends to the audit log |
 | `auth` | gets a new refresh token in the browser and saves it into `.env` (never printed) |
+
+| Agent memory (local files only) | |
+|---|---|
+| `note "<text>"` | one verified lesson into the agent's dated notes (`memory.md`) |
+| `agent-files [--dir] [--dry-run]` | rewrites the generated section of the agent's `agents.md` (the suggest rules by area) and `tools.md` (the commands), so the agent's files follow the CLI; text outside the markers is kept |
+
+An agent that runs this CLI on a schedule keeps Markdown files about itself. Set `AGENT_MEMORY_DIR`
+(the folder with `agents.md`, `tools.md`, `memory.md`), and optionally `PLANNER_EXE` + `PLANNER_AGENT`
+when a planner owns the notes (`<planner> agent memory "<agent>" --add "<note>"`, append-only). Then
+`apply` notes every applied plan, `review-changes --note` notes its measured effect once, and a daily
+`agent-files` keeps the capability lists current. A note that cannot be written never fails `apply`.
 
 A plan looks like this (shortened):
 
