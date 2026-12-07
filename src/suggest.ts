@@ -6,6 +6,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { CliError } from './config.js'
 import { keywordConflicts, missingAccentVariants, negativeBlocks, subsumes, type MissingVariant, type ScopedNegative } from './negatives.js'
+import { judgeSegments, topSlotOverpay, type SegmentBy, type SegmentRow } from './segments.js'
 import { duplicateAdsAcrossGroups, keywordCoverage, lintAd, lintAssets, type AdText, type SitelinkText, type Snippet } from './adcopy.js'
 
 /** negative-missing-accent-variant: one finding per campaign or list, one plan command per match type. */
@@ -24,6 +25,41 @@ function accentFinding(missing: MissingVariant[], target: string, campaign: stri
     action: [...byMatch].map(([match, terms]) => `google-ads add-negative ${target} --terms ${quote(terms.join(','))} --match ${match}`).join(' && '),
   }
 }
+
+/** Every rule `analyze` can report, by area: what `agent-files` writes into the agent's agents.md. */
+export const RULE_CATALOG: Array<{ rule: string; area: string; checks: string }> = [
+  { rule: 'tracking-unverified', area: 'Measurement', checks: 'no verified tracking date, or the window starts before it: conversion rules are skipped' },
+  { rule: 'invalid-conversion-period', area: 'Measurement', checks: 'the window overlaps a period with broken conversion data' },
+  { rule: 'measurement-suspect', area: 'Measurement', checks: 'many clicks and zero conversions: tracking may be broken' },
+  { rule: 'no-auction', area: 'Serving and bidding', checks: 'no impressions and no impression share: not in auctions (billing?)' },
+  { rule: 'smart-bidding-without-signal', area: 'Serving and bidding', checks: 'Smart Bidding with too few conversions: back to Maximize clicks with a CPC cap' },
+  { rule: 'rank-lost', area: 'Serving and bidding', checks: 'many impressions lost to ad rank' },
+  { rule: 'budget-limited', area: 'Serving and bidding', checks: 'impressions lost to budget' },
+  { rule: 'presence-or-interest', area: 'Targeting', checks: 'local business reaching people outside the area' },
+  { rule: 'age-without-conversions', area: 'Targeting', checks: 'an age range with spend and no (trusted) conversions' },
+  { rule: 'broad-phrase-share', area: 'Keywords', checks: 'broad and phrase keywords take most of the keyword spend' },
+  { rule: 'promote-to-exact', area: 'Keywords', checks: 'a search term that converts or gets clicks is not an exact keyword yet' },
+  { rule: 'always-negative', area: 'Negatives', checks: 'a search term contains a word the business never wants' },
+  { rule: 'wasted-search-terms', area: 'Negatives', checks: 'search terms with spend above the waste threshold and no conversions' },
+  { rule: 'negative-missing-accent-variant', area: 'Negatives', checks: 'an accented negative without its unaccented twin' },
+  { rule: 'negative-blocks-keyword', area: 'Negatives', checks: 'a negative blocks one of the account\'s own serving keywords' },
+  { rule: 'low-quality-score-spend', area: 'Quality Score', checks: 'too much spend on keywords with a low Quality Score; names the weakest component' },
+  { rule: 'ad-keyword-coverage', area: 'Ads and assets', checks: 'keywords that are not word for word in a headline' },
+  { rule: 'single-rsa', area: 'Ads and assets', checks: 'an ad group with one responsive search ad' },
+  { rule: 'ad-pinning', area: 'Ads and assets', checks: 'pins that limit the ad combinations' },
+  { rule: 'duplicate-ads', area: 'Ads and assets', checks: 'the same ad in several ad groups' },
+  { rule: 'ad-assets', area: 'Ads and assets', checks: 'too few sitelinks, callouts, snippets, or no call asset' },
+  { rule: 'cpc-cap-missing', area: 'Cost per click and conversion', checks: 'Maximize clicks without a CPC cap: single clicks can cost many times the average' },
+  { rule: 'cpc-cap-binding', area: 'Cost per click and conversion', checks: 'average CPC at the cap and many impressions lost to rank: the cap limits reach' },
+  { rule: 'cpc-cap-high', area: 'Cost per click and conversion', checks: 'budget-limited with the average CPC near the cap: a lower cap buys more clicks' },
+  { rule: 'segment-zero-conversions', area: 'Cost per click and conversion', checks: 'a time block, weekday or device with enough expected conversions and none (minimum-data gate)' },
+  { rule: 'segment-high-cpa', area: 'Cost per click and conversion', checks: 'a time block, weekday or device whose cost per conversion is far above the campaign\'s' },
+  { rule: 'top-slot-overpay', area: 'Cost per click and conversion', checks: 'top-of-page clicks cost much more but do not convert better' },
+  { rule: 'smart-bidding-ready', area: 'Cost per click and conversion', checks: '30+ verified conversions in 30 days, steady weeks: ready for Maximize conversions' },
+  { rule: 'anomaly-serving-stopped', area: 'Anomalies', checks: 'yesterday no impressions after a normal month' },
+  { rule: 'anomaly-cost-spike', area: 'Anomalies', checks: 'yesterday\'s cost far above the daily average' },
+  { rule: 'anomaly-weekly', area: 'Anomalies', checks: 'last 7 days against the 3 weeks before: clicks, cost, CPC, conversions' },
+]
 
 export interface Rules {
   /** Date (YYYY-MM-DD) from which conversions were verified end to end. null = never: no conversion is trusted. */
@@ -48,6 +84,22 @@ export interface Rules {
   anomalyMinWeeklyClicks: number
   /** Yesterday's cost at least this many times the average daily cost of the previous 28 days. */
   costSpikeFactor: number
+  /** Days of segment data (time, weekday, device, position) for the cost rules; never before trackingVerifiedOn. */
+  segmentDays: number
+  segmentMinExpectedConversions: number
+  segmentCostFactor: number
+  segmentMinConversions: number
+  campaignMinConversions: number
+  cpaWorseFactor: number
+  topSlotCpcFactor: number
+  /** the average CPC counts as "at the cap" from this share of the cap */
+  cpcCapNearShare: number
+  /** cpc-cap-binding: impressions lost to rank at least this share */
+  capRankLostHigh: number
+  /** smart-bidding-ready: verified conversions in the last 30 days */
+  smartBiddingReadyConversions: number
+  /** smart-bidding-ready: each of the last 4 weeks within this share of their mean */
+  smartBiddingWeeklySpread: number
   alwaysNegative: string[]
   invalidConversionPeriods: Array<{ from: string; to: string; reason?: string }>
 }
@@ -68,6 +120,17 @@ export const DEFAULT_RULES: Rules = {
   anomalyRisePct: 1,
   anomalyMinWeeklyClicks: 20,
   costSpikeFactor: 2,
+  segmentDays: 90,
+  segmentMinExpectedConversions: 3,
+  segmentCostFactor: 3,
+  segmentMinConversions: 5,
+  campaignMinConversions: 30,
+  cpaWorseFactor: 1.5,
+  topSlotCpcFactor: 1.5,
+  cpcCapNearShare: 0.85,
+  capRankLostHigh: 0.3,
+  smartBiddingReadyConversions: 30,
+  smartBiddingWeeklySpread: 0.2,
   alwaysNegative: [],
   invalidConversionPeriods: [],
 }
@@ -110,6 +173,8 @@ export interface CampaignData {
   impressionShare: number | null
   rankLost: number | null
   budgetLost: number | null
+  /** Maximize clicks CPC cap (account currency), when set */
+  maxCpc?: number
 }
 export interface KeywordData {
   criterion: string; text: string; match: string; status: string; campaignId: string; adGroup: string
@@ -146,6 +211,10 @@ export interface SuggestData {
   ages: AgeData[]
   /** Daily campaign metrics of the last 30 days (ending windowEnd = yesterday), for the anomaly rules. */
   daily?: DailyData[]
+  /** Campaign metrics by time block, weekday, device and position, in segmentWindow (verified conversions only). */
+  segments?: SegmentRow[]
+  /** The window of `segments`; absent when tracking is not verified long enough (under 14 days). */
+  segmentWindow?: { from: string; to: string; days: number }
 }
 
 export type Severity = 'high' | 'medium' | 'low'
@@ -667,6 +736,133 @@ export function analyze(data: SuggestData, rules: Rules): { measurementTrusted: 
       playbook: 'knowledge/playbook/targeting.md',
       action: `google-ads set-age --ad-group ${agId} --exclude ${bad.map(b => b.age).join(',')}`,
     })
+  }
+
+  // --- cost per click and cost per conversion (knowledge/playbook/cpc-and-cpa.md) ----------------
+  const playbookCost = 'knowledge/playbook/cpc-and-cpa.md'
+  const roundCap = (v: number) => { const step = v >= 1000 ? 50 : v >= 100 ? 10 : v >= 10 ? 1 : 0.1; return Math.round(Math.round(v / step) * step * 100) / 100 }
+  for (const c of data.campaigns) {
+    if (c.biddingStrategyType !== 'TARGET_SPEND' || !c.clicks) continue
+    const cpc = c.cost / c.clicks
+    if (!c.maxCpc) {
+      const cap = cpcCap(cpc)
+      add({
+        rule: 'cpc-cap-missing',
+        severity: 'medium',
+        campaign: c.name,
+        title: 'Maximize clicks without a CPC cap',
+        why: `Average CPC ${money(cpc)}. Without a cap single clicks can cost many times that; a generous cap (about 4x the average) stops them without choking serving.`,
+        playbook: playbookCost,
+        action: cap ? `google-ads set-bidding --campaign ${c.id} --strategy max-clicks --max-cpc ${cap}` : undefined,
+      })
+      continue
+    }
+    if (cpc < rules.cpcCapNearShare * c.maxCpc) continue
+    if (c.budgetLost !== null && c.budgetLost >= rules.budgetLostHigh) {
+      const lower = roundCap(c.maxCpc * 0.85)
+      add({
+        rule: 'cpc-cap-high',
+        severity: 'medium',
+        campaign: c.name,
+        title: `Budget-limited and the average CPC (${money(cpc)}) is near the cap (${money(c.maxCpc)})`,
+        why: `${pct(c.budgetLost)} of impressions lost to budget: the money runs out, so cheaper clicks mean more clicks. ` +
+          'Lower the cap by about 15 %, one step at a time; after 14 days check that clicks rose and the conversion rate did not fall by more than a fifth (review-changes), else go back.',
+        playbook: playbookCost,
+        action: `google-ads set-bidding --campaign ${c.id} --strategy max-clicks --max-cpc ${lower}`,
+      })
+    } else if (c.rankLost !== null && c.rankLost >= rules.capRankLostHigh) {
+      const higher = roundCap(c.maxCpc * 1.2)
+      add({
+        rule: 'cpc-cap-binding',
+        severity: 'low',
+        campaign: c.name,
+        title: `The CPC cap (${money(c.maxCpc)}) limits reach: average CPC ${money(cpc)}, ${pct(c.rankLost)} lost to rank`,
+        why: 'Raise the cap only if the cost per conversion is acceptable; first try the free rank gains (assets, keyword in the headline, landing page, Quality Score).',
+        playbook: playbookCost,
+        action: `google-ads set-bidding --campaign ${c.id} --strategy max-clicks --max-cpc ${higher}`,
+      })
+    }
+  }
+
+  if (data.segments?.length && data.segmentWindow) {
+    const w = data.segmentWindow
+    const label: Record<SegmentBy, string> = { hour: 'time block', day: 'weekday', device: 'device', slot: 'position' }
+    const advice: Record<SegmentBy, string> = {
+      hour: 'Ad schedule: leave the block out or lower its bid (Maximize clicks and manual CPC only; Smart Bidding ignores schedule adjustments, on/off still applies). Show ads only when someone can answer the phone.',
+      day: 'Ad schedule by weekday, as for time blocks. Change one thing at a time.',
+      device: 'Device bid adjustment, at most -20 % per step, then wait 14 days. Never cut mobile on CPC alone for a call business; Smart Bidding applies only -100 %.',
+      slot: '',
+    }
+    for (const c of data.campaigns) {
+      for (const by of ['hour', 'day', 'device'] as SegmentBy[]) {
+        const judged = judgeSegments(data.segments.filter(r => r.campaignId === c.id && r.by === by), rules)
+        const zero = judged.filter(j => j.judgement === 'zero-conversions')
+        const high = judged.filter(j => j.judgement === 'high-cpa')
+        const total = judged.reduce((s, j) => s + j.conversions, 0)
+        if (zero.length) {
+          add({
+            rule: 'segment-zero-conversions',
+            severity: 'medium',
+            campaign: c.name,
+            title: `No conversions in ${label[by]} ${zero.map(z => z.key).join(', ')} although about ${zero.map(z => z.expectedConversions).join(' / ')} were expected`,
+            why: `${w.from} – ${w.to}: ${zero.map(z => `${z.key}: ${money(z.cost)} cost, ${z.clicks} clicks, 0 conv.`).join('; ')}; the campaign had ${total} conversions. ${advice[by]}`,
+            playbook: playbookCost,
+          })
+        }
+        if (high.length) {
+          const cpa = judged.reduce((s, j) => s + j.cost, 0) / (total || 1)
+          add({
+            rule: 'segment-high-cpa',
+            severity: 'low',
+            campaign: c.name,
+            title: `Cost per conversion far above the campaign's (${money(cpa)}) in ${label[by]} ${high.map(h => h.key).join(', ')}`,
+            why: `${w.from} – ${w.to}: ${high.map(h => `${h.key}: CPA ${money(h.cpa ?? 0)}, ${h.conversions} conv.`).join('; ')}. Lower the bid there rather than switching it off: it still converts. ${advice[by]}`,
+            playbook: playbookCost,
+          })
+        }
+      }
+      const over = topSlotOverpay(judgeSegments(data.segments.filter(r => r.campaignId === c.id && r.by === 'slot'), rules), rules)
+      if (over) {
+        add({
+          rule: 'top-slot-overpay',
+          severity: 'low',
+          campaign: c.name,
+          title: `Top-of-page clicks cost ${money(over.top.cpc!)} against ${money(over.other.cpc!)} below, and do not convert better`,
+          why: `${w.from} – ${w.to}: conversion rate ${over.top.convRate} % on top, ${over.other.convRate} % below. A lower CPC cap or bids trade position for price; ` +
+            'lower in steps, because falling below the organic results can cut the conversion rate too.',
+          playbook: playbookCost,
+        })
+      }
+    }
+  }
+
+  // smart-bidding-ready: verified conversions, steady weeks (the last 28 days of the daily data)
+  if (data.daily?.length) {
+    for (const c of data.campaigns) {
+      if (SMART.has(c.biddingStrategyType)) continue
+      const days = data.daily.filter(d => d.campaignId === c.id).sort((a, b) => a.date.localeCompare(b.date))
+      const conv = days.reduce((s, d) => s + d.conversions, 0)
+      if (conv < rules.smartBiddingReadyConversions || !days.length) continue
+      // the 30 daily rows must all be after verified tracking and outside invalid periods
+      const first = days[0].date, lastDay = days.at(-1)!.date
+      if (!rules.trackingVerifiedOn || rules.trackingVerifiedOn > first) continue
+      if (rules.invalidConversionPeriods.some(p => p.from <= lastDay && p.to >= first)) continue
+      const last = days.at(-1)!.date
+      const weekOf = (date: string) => Math.floor((Date.parse(`${last}T00:00:00`) - Date.parse(`${date}T00:00:00`)) / (7 * 86_400_000))
+      const weeks = [0, 1, 2, 3].map(w => days.filter(d => weekOf(d.date) === w).reduce((s, d) => s + d.conversions, 0))
+      const mean = weeks.reduce((s, v) => s + v, 0) / 4
+      if (!mean || weeks.some(v => Math.abs(v - mean) > rules.smartBiddingWeeklySpread * mean)) continue
+      add({
+        rule: 'smart-bidding-ready',
+        severity: 'low',
+        campaign: c.name,
+        title: `${Math.round(conv)} verified conversions in 30 days, steady weeks (${weeks.slice().reverse().map(v => Math.round(v)).join(' / ')}): ready for Maximize conversions`,
+        why: 'Start without a target CPA; expect a higher CPC and 1–2 weaker weeks while it learns. No other bid or budget change for 2–3 weeks before and after. ' +
+          'Add a target CPA later, at or above the actual 30-day cost per conversion.',
+        playbook: 'knowledge/playbook/bidding.md',
+        action: `google-ads set-bidding --campaign ${c.id} --strategy max-conversions`,
+      })
+    }
   }
 
   findings.sort((a, b) => ORDER[a.severity] - ORDER[b.severity])

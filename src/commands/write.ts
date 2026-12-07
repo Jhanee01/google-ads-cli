@@ -9,6 +9,8 @@ import {
   matchType, strategy, type Change, type GeoType,
 } from '../builders.js'
 import { audit, checkPlan, createPlan, loadPlan, markApplied, savePlan } from '../plan.js'
+import { addNote, memoryConfigured } from '../memory.js'
+import { reviewWindows } from '../review.js'
 import {
   adGroupAges, adGroupKeywords, campaignConversions30d, campaignLocations, campaignNegatives, findKeywords, geoByIds, getAdGroup, getCampaign,
   listCampaigns,
@@ -438,6 +440,11 @@ Set DENY_COMMANDS=apply in the agent's environment to enforce that.`)
       }
       markApplied(file, plan, results)
       audit({ event: 'applied', planId: plan.id, hash: plan.hash, customerId: plan.customerId, command: plan.command, summary: plan.summary, results })
-      out({ status: 'applied', plan: plan.id, summary: plan.summary, results })
+      // The account has changed: a note that could not be written is reported, never an error.
+      const reviewOn = reviewWindows(new Date(), 7).readyOn
+      const memory = memoryConfigured()
+        ? addNote(`Applied ${plan.command} (plan ${plan.id}): ${plan.summary.join('; ')}. Measure it with review-changes from ${reviewOn}.`)
+        : undefined
+      out({ status: 'applied', plan: plan.id, summary: plan.summary, results, reviewOn, ...(memory ? { memory } : {}) })
     })
 }

@@ -26,5 +26,6 @@ account's own pages before it proposes a plan.
 | [negatives](playbook/negatives.md) | Build the negative list before launch, by category; negatives match no close variants, and an accented and an unaccented negative are two keywords. |
 | [targeting](playbook/targeting.md) | Presence-only for local services; age, gender and schedule only with valid conversion data. |
 | [quality-score](playbook/quality-score.md) | A low Quality Score is a higher price per click; fix the BELOW_AVERAGE component that carries the most spend. |
+| [cpc-and-cpa](playbook/cpc-and-cpa.md) | Free rank and waste first, then the CPC cap; time, weekday, device and position only past the minimum-data gate; Smart Bidding at 30+ verified conversions and steady weeks. |
 | [assets-and-mobile](playbook/assets-and-mobile.md) | When calls are the goal and traffic is mobile, assets and call-focused ads are the cheapest rank gain. |
 | [approval](playbook/approval.md) | Every write is a plan with what, why and expected effect; re-check 24–72 h later and log it. |

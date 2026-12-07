@@ -6,6 +6,8 @@ import { registerAuth } from './commands/auth.js'
 import { registerSuggest } from './commands/suggest.js'
 import { registerNegatives } from './commands/negatives.js'
 import { registerAds } from './commands/ads.js'
+import { registerCompetitors, registerKeywordPlan } from './commands/competitors.js'
+import { registerMemory } from './commands/memory.js'
 
 /** Exact command names, or a prefix ending in "*" (e.g. "set-*"). */
 export function isDenied(command: string, deny: string[]): string | undefined {
@@ -48,7 +50,11 @@ QUICK REFERENCE:
   geo-search      find geo target IDs by name
   ads             live ads by ad group with the ad copy checks (keyword in headline, pins, assets)
   keyword-ideas   Keyword Planner ideas for an area: volume, competition, bid range
+  keyword-plan    universal keyword planner: seeds + page + own site + competitors → themes, CPC, seasonality, clicks/day
+  competitor-keywords  keywords from competitors' websites (Keyword Planner site seed), gaps vs. the account
+  review-changes  measured effect of applied plans: CPC, CTR, conversions, CPA before vs after
   check-spec      check a create-campaign spec (limits + playbook) without uploading anything
+  segments        CPC / CPA by time block, weekday, device and position, with the minimum-data gate
   suggest         rule-based findings from the playbook, each with the plan command to run
   add-negative    PLAN  add negative keywords to a campaign or a shared list (--with-accent-variants)
   remove-negative PLAN  remove negative keywords from a campaign
@@ -64,7 +70,9 @@ QUICK REFERENCE:
   add-ad          PLAN  a new RSA in an existing ad group
   set-campaign-status PLAN  start (--enable) or pause (--pause) campaigns
   set-campaign-assets PLAN  link / unlink assets of a campaign, create sitelinks
-  apply           HUMAN applies a plan
+  note            AGENT FILES  a verified lesson into the agent's notes (memory.md)
+  agent-files     AGENT FILES  refresh the generated rules / commands section of agents.md and tools.md
+  apply           HUMAN applies a plan (and notes it in the agent's memory when configured)
   auth            HUMAN gets a new refresh token into .env`)
     .option('--deny <commands>', 'extra comma-separated denied commands (added to DENY_COMMANDS)', '')
     .showHelpAfterError()
@@ -78,6 +86,9 @@ QUICK REFERENCE:
   registerWrite(program)
   registerNegatives(program)
   registerAds(program)
+  registerKeywordPlan(program)
+  registerCompetitors(program)
+  registerMemory(program)
   registerAuth(program)
   return program
 }

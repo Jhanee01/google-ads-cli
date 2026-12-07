@@ -3,7 +3,7 @@
  * plan → file → apply, and the safety checks around apply.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildProgram, isDenied } from '../src/program.js'
@@ -32,7 +32,18 @@ function fakeApi(url: string, body: any): unknown {
     if (q.includes('FROM customer ')) return [{ results: [{ customer: { id: '111', descriptiveName: 'Demo', currencyCode: 'HUF', timeZone: 'Europe/Budapest' } }] }]
     if (q.includes('FROM campaign_criterion') && q.includes("'KEYWORD'")) return [{ results: [] }]
     if (q.includes('FROM campaign ')) return [{ results: [CAMPAIGN_ROW] }]
+    if (q.includes('FROM geo_target_constant')) {
+      const g = (id: string, name: string, canonicalName: string, targetType: string) => ({ geoTargetConstant: { id, name, canonicalName, targetType, countryCode: 'HU', status: 'ENABLED' } })
+      return [{ results: [g('1007633', 'Budapest', 'Budapest,Hungary', 'City'), g('9999', 'Budapest District V', 'Budapest District V,Hungary', 'City District')] }]
+    }
     return [{ results: [] }]
+  }
+  if (url.endsWith(':generateKeywordIdeas')) {
+    const site = body.siteSeed?.site
+    const idea = (text: string, n: number) => ({ text, keywordIdeaMetrics: { avgMonthlySearches: String(n), competition: 'HIGH', lowTopOfPageBidMicros: '100000000', highTopOfPageBidMicros: '400000000' } })
+    if (site === 'rival.hu') return { results: [idea('debris removal', 500), idea('rival prices', 50)] }
+    if (site === 'other.hu') return { results: [idea('debris removal', 400), idea('waste bags', 90)] }
+    return { results: [idea('waste bags', 90)] }
   }
   if (url.endsWith('googleAds:mutate')) return { mutateOperationResponses: body.mutateOperations.map(() => ({})) }
   if (url.endsWith(':mutate')) return { results: body.operations.map((_: unknown, i: number) => ({ resourceName: `customers/111/x/${i}` })) }
@@ -200,5 +211,97 @@ describe('create-campaign and set-campaign-status', () => {
     const res = await run('set-campaign-status', '--campaign', '10', '--pause')
     expect(res.summary[0]).toMatch(/pause campaign "Search – City"/)
     expect(mutateCalls()[0].body.operations[0]).toEqual({ updateMask: 'status', update: { resourceName: 'customers/111/campaigns/10', status: 'PAUSED' } })
+  })
+})
+
+describe('competitor-keywords', () => {
+  it('asks the Keyword Planner per site with a site seed, one after the other, and merges', async () => {
+    const res = await run('competitor-keywords', '--site', 'https://rival.hu/x,other.hu', '--own', 'example.hu', '--geo', '1007633', '--language', '1024')
+    const seeds = calls.filter(c => c.url.endsWith(':generateKeywordIdeas')).map(c => c.body.siteSeed.site)
+    expect(seeds).toEqual(['rival.hu', 'other.hu', 'example.hu'])
+    expect(res.ideas.map((i: any) => [i.keyword, i.sites.length, i.onOwnSite, i.brandOf])).toEqual([
+      ['debris removal', 2, false, null], ['waste bags', 1, true, null], ['rival prices', 1, false, 'rival.hu'],
+    ])
+    expect(res.ideas[0]).toMatchObject({ highTopOfPageBid: 400, inAccount: null, blockedIn: [] })
+    expect(mutateCalls()).toHaveLength(0)
+  })
+})
+
+describe('agent memory', () => {
+  it('apply writes a note into the agent memory; review-changes waits for full days', async () => {
+    process.env.AGENT_MEMORY_DIR = join(dir, 'mem')
+    try {
+      const { plan } = await run('set-bidding', '--campaign', '10', '--strategy', 'max-clicks', '--max-cpc', '400')
+      const res = await run('apply', plan, '--yes')
+      expect(res.memory).toMatchObject({ written: true, via: 'file' })
+      const notes = readFileSync(join(dir, 'mem', 'memory.md'), 'utf8')
+      expect(notes).toMatch(/- \d{4}-\d{2}-\d{2}: Applied set-bidding \(plan .*\): .*Measure it with review-changes from \d{4}-\d{2}-\d{2}\./)
+      const review = await run('review-changes')
+      expect(review.reviewed).toEqual([])
+      expect(review.pending).toHaveLength(1)
+      expect(review.pending[0]).toMatchObject({ command: 'set-bidding', readyOn: res.reviewOn })
+    } finally {
+      process.env.AGENT_MEMORY_DIR = ''
+    }
+  })
+
+  it('agent-files writes the rules and commands sections', async () => {
+    const mem = join(dir, 'mem2')
+    mkdirSync(mem)
+    const res = await run('agent-files', '--dir', mem)
+    expect(res.files.map((f: any) => f.changed)).toEqual([true, true])
+    const tools = readFileSync(join(mem, 'tools.md'), 'utf8')
+    expect(tools).toContain('`competitor-keywords`')
+    expect(tools).toContain('(write a validated plan file; a human applies it)**\n- `add-negative`')
+    expect(readFileSync(join(mem, 'agents.md'), 'utf8')).toContain('`wasted-search-terms`')
+  })
+})
+
+describe('keyword-plan', () => {
+  it('resolves a place name, sends seeds 20 at a time with average CPC, merges sources, excludes words and groups themes', async () => {
+    const seeds = Array.from({ length: 21 }, (_, i) => `seed${i}`).join(',')
+    const res = await run('keyword-plan', '--seed', seeds, '--competitor', 'rival.hu', '--geo', 'Budapest', '--language', 'en',
+      '--exclude', 'prices', '--daily-budget', '2000')
+    const req = calls.filter(c => c.url.endsWith(':generateKeywordIdeas')).map(c => c.body)
+    expect(req.map(b => b.keywordSeed?.keywords.length ?? b.siteSeed.site)).toEqual([20, 1, 'rival.hu'])
+    expect(req[0]).toMatchObject({ language: 'languageConstants/1000', geoTargetConstants: ['geoTargetConstants/1007633'], historicalMetricsOptions: { includeAverageCpc: true } })
+    expect(res.geo).toEqual([{ id: '1007633', name: 'Budapest,Hungary' }])
+    expect(res.sources).toEqual([{ source: 'seed', ideas: 2 }, { source: 'competitor:rival.hu', ideas: 2 }])
+    expect(res.excluded).toEqual([{ keyword: 'rival prices', reason: 'contains "prices"' }])
+    const all = res.themes.flatMap((t: any) => t.ideas)
+    expect(all.find((i: any) => i.keyword === 'debris removal')).toMatchObject({ sources: ['competitor:rival.hu'], planCpc: 250, inAccount: null })
+    expect(res.themes[0]).toHaveProperty('clicksPerDay')
+    expect(res.offTopic.words.length).toBeGreaterThan(0)
+    expect(Array.isArray(res.gaps)).toBe(true)
+    for (const g of res.gaps) expect(g.competitors).toEqual(['rival.hu'])
+    expect(mutateCalls()).toHaveLength(0)
+  })
+
+  it('lists on-topic competitor ideas the account lacks as gaps, and drops off-topic ideas on request', async () => {
+    const res = await run('keyword-plan', '--seed', 'debris', '--competitor', 'rival.hu,other.hu', '--geo', '1007633', '--language', 'en', '--no-off-topic')
+    expect(res.offTopic).toEqual({ count: 2, words: ['debris'], dropped: true })
+    expect(res.gaps).toEqual([{ keyword: 'debris removal', avgMonthlySearches: 500, planCpc: 250, competitors: ['rival.hu', 'other.hu'], onOwnSite: null }])
+    const all = res.themes.flatMap((t: any) => t.ideas.map((i: any) => [i.keyword, i.onTopic]))
+    expect(all).toEqual([['debris removal', true]])
+  })
+
+  it('refuses an unknown language and a run without a source', async () => {
+    await expect(run('keyword-plan', '--seed', 'a', '--geo', '1007633', '--language', 'xx')).rejects.toThrow(/Unknown language/)
+    await expect(run('keyword-plan', '--geo', '1007633', '--language', 'hu')).rejects.toThrow(/at least one source/)
+    await expect(run('keyword-plan', '--site', 'example.hu', '--geo', '1007633', '--language', 'hu', '--no-off-topic')).rejects.toThrow(/needs --seed/)
+  })
+})
+
+describe('segments', () => {
+  it('queries each dimension in an explicit window and says when conversions are not verified', async () => {
+    const res = await run('segments', '--by', 'hour,slot', '--days', '60', '--campaign', '10')
+    const q = calls.filter(c => c.url.endsWith(':searchStream')).map(c => c.body.query as string).filter(s => s.includes('segments.date BETWEEN'))
+    expect(q).toHaveLength(2)
+    expect(q[0]).toContain('segments.hour')
+    expect(q[1]).toContain('segments.slot')
+    expect(q[0]).toContain('campaign.id = 10')
+    expect(res.conversionsTrusted).toBe(false)
+    expect(res.note).toMatch(/not verified/)
+    await expect(run('segments', '--by', 'week')).rejects.toThrow(/--by takes/)
   })
 })
